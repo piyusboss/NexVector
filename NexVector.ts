@@ -1,6 +1,6 @@
 /**
  * @library NexVector
- * @version 1.0.0
+ * @version 1.0.2
  * @description Pure Mathematics Context Optimizer & Token Compressor for LLMs.
  * @author Piyush (Nexari AI)
  * @license MIT
@@ -12,10 +12,11 @@ export interface ContextOptions {
     headTailKeepLength?: number; // How many chars to keep at start and end during compression (Default: 150)
 }
 
+// 🛡️ STRICT INTERFACE: Removed [key: string]: any to block random data
 export interface ChatMessage {
     role: string;
     content: string;
-    [key: string]: any; // To support extra fields like tool_calls, attachments, name, etc.
+    name?: string; // Standard LLM field, allowed for system/function roles
 }
 
 export class NexVector {
@@ -24,6 +25,28 @@ export class NexVector {
         charsPerToken: 4,
         headTailKeepLength: 150
     };
+
+    /**
+     * 🛡️ STRICT VALIDATOR: Ensures only pure conversation text passes.
+     * Blocks attachments, tool calls, sources, or any multimodal objects.
+     */
+    private static validateMessageStrict(msg: any): void {
+        if (!msg || typeof msg !== 'object') {
+            throw new Error("NexVector Error: Invalid message format. Expected an object.");
+        }
+        
+        if (typeof msg.role !== 'string' || typeof msg.content !== 'string') {
+            throw new Error(`NexVector Error: Message must strictly contain string 'role' and 'content'. Found: ${JSON.stringify(msg)}`);
+        }
+        
+        // Block forbidden keys that indicate multimodal or tool data
+        const forbiddenKeys = ['attachments', 'tool_calls', 'tool_call_id', 'sources', 'AI_thought'];
+        for (const key of forbiddenKeys) {
+            if (key in msg && msg[key] !== null && msg[key] !== undefined) {
+                throw new Error(`NexVector Security Block: Message contains forbidden key '${key}'. NexVector only processes pure text conversations. Filter your array before passing it.`);
+            }
+        }
+    }
 
     /**
      * 🧮 Fast Token Estimator (Zero API cost)
@@ -38,7 +61,13 @@ export class NexVector {
      * Keeps the intent (start) and conclusion (end), replaces the middle.
      */
     public static compressText(text: string, keepLength: number): string {
-        if (!text || text.length <= keepLength * 2) return text;
+        const warningTemplateSize = 90; // Approx characters added by our warning string
+        const minimumCompressibleSize = (keepLength * 2) + warningTemplateSize;
+
+        // 🛡️ Math Fix: Only compress if removing the middle actually saves space
+        if (!text || text.length <= minimumCompressibleSize) {
+            return text; 
+        }
 
         const head = text.substring(0, keepLength);
         const tail = text.substring(text.length - keepLength);
@@ -49,18 +78,21 @@ export class NexVector {
 
     /**
      * 🚀 MAIN ENGINE: Orchestrates the Sliding Window & Rolling Compression
-     * @param messages Full conversation history array
+     * @param messages Full conversation history array (STRICTLY TEXT ONLY)
      * @param maxTokens Maximum token budget for context (e.g., 12000)
      * @param options Configuration for safe zones and compression rules
      */
-    public static optimize(messages: ChatMessage[], maxTokens: number, options?: ContextOptions): ChatMessage[] {
+    public static optimize(messages: any[], maxTokens: number, options?: ContextOptions): ChatMessage[] {
         const config = { ...this.DEFAULT_OPTIONS, ...options };
         
         if (!messages || messages.length === 0) return [];
 
-        // 1. Separate System Prompt (Always kept untouched)
+        // 1. 🛡️ FIREWALL: Validate every message before processing
+        messages.forEach(msg => this.validateMessageStrict(msg));
+
+        // 2. Separate System Prompt (Always kept untouched)
         let systemPrompt: ChatMessage | null = null;
-        let chatHistory = [...messages];
+        let chatHistory = [...messages] as ChatMessage[];
 
         if (chatHistory[0]?.role === "system") {
             systemPrompt = chatHistory.shift() as ChatMessage;
@@ -69,7 +101,7 @@ export class NexVector {
         // Calculate initial token budget used by System Prompt
         let currentTokens = systemPrompt ? this.estimateTokens(systemPrompt.content, config.charsPerToken) : 0;
 
-        // 2. Extract the "Safe Zone" (Most recent messages that dictate current flow)
+        // 3. Extract the "Safe Zone" (Most recent messages that dictate current flow)
         const safeZoneMessages: ChatMessage[] = [];
         const safeZoneLimit = Math.min(config.safeZoneCount, chatHistory.length);
         
@@ -79,7 +111,7 @@ export class NexVector {
             currentTokens += this.estimateTokens(msg.content, config.charsPerToken);
         }
 
-        // 3. Process remaining middle/old messages (Greedy Token Filler + Compression)
+        // 4. Process remaining middle/old messages (Greedy Token Filler + Compression)
         const optimizedOldMessages: ChatMessage[] = [];
         
         // Loop from newest to oldest among the remaining messages
@@ -105,7 +137,7 @@ export class NexVector {
             }
         }
 
-        // 4. Reconstruct the final highly-optimized array
+        // 5. Reconstruct the final highly-optimized array
         const finalPayload: ChatMessage[] = [];
         if (systemPrompt) finalPayload.push(systemPrompt);
         finalPayload.push(...optimizedOldMessages);
